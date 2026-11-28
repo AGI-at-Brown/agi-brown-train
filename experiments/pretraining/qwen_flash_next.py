@@ -49,7 +49,7 @@ def main():
   parser.add_argument("--output", type=Path, required=True, help="Final training-state checkpoint")
   parser.add_argument("--steps", type=int)
   parser.add_argument("--checkpoint-every", type=int, default=1000)
-  parser.add_argument("--log-every", type=int, help="Steps between loss reports")
+  parser.add_argument("--log-every", type=int, help="Steps between loss reports (default 50); each report is the mean since the last")
   parser.add_argument("--wandb", action="store_true", help="Log training loss to Weights & Biases")
   parser.add_argument("--tiny", action="store_true")
   parser.add_argument("--num-devices", type=int, default=1)
@@ -88,7 +88,7 @@ def main():
   batch_size_per_device = args.batch_size_per_device or cfg.batch_size
   cfg = cfg.replace(batch_size=batch_size_per_device * args.num_devices)
   latest = args.output.with_suffix(".latest" + args.output.suffix)
-  log_every = args.log_every or (10 if args.common_crawl else 1)
+  log_every = args.log_every or 50
   logger.info("Global batch size %d, sequence length %d, loss interval %d steps",
               cfg.batch_size, cfg.weight_cfg.T, log_every)
 
