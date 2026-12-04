@@ -11,6 +11,7 @@ H = 64
 V = 49152
 T = 2048
 rope_theta = 10000.0
+mlp_type = "swiglu"   # gate, up and down projections (hidden_act = "silu")
 
 [architecture]
 name = "llama"
