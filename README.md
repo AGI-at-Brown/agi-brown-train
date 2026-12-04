@@ -28,5 +28,7 @@ them, are in [experiments/models_130m](experiments/models_130m/README.md).
 - [ ] hyper-connections
 - [ ] untie params.embed (easy task)
 - [ ] swiglu for dense transformer (easy task)
+- [ ] learning rate warmup (easy task)
+- [ ] cosine learning rate decay (easy task)
 - [ ] profile and try to saturate GPU
 - [ ] multi-token prediction
