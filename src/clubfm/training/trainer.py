@@ -179,7 +179,8 @@ def _tokenized_batches(train_cfg, lines):
 
 
 def get_dataset(train_cfg):
-  if Path(train_cfg.dataset_path).suffix.lower() == ".parquet":
+  path = Path(train_cfg.dataset_path)
+  if path.is_dir() or path.suffix.lower() == ".parquet":
     from clubfm.data.sources.parquet import read_documents
 
     eos = getattr(train_cfg.weight_cfg, "eos_token_id", None)

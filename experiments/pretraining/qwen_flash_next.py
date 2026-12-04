@@ -2,10 +2,10 @@
 
 import argparse
 import logging
-from contextlib import closing, nullcontext
+from contextlib import ExitStack, closing, nullcontext
 from itertools import islice
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 import jax
 import numpy as np
@@ -41,7 +41,7 @@ def main():
   parser.add_argument("--config", type=Path, default=Path("configs/cluster/qwen_flash_next.toml"))
   source = parser.add_mutually_exclusive_group()
   source.add_argument(
-    "--dataset-path", type=Path, help="Fixed-length text file or Parquet shard with a text column"
+    "--dataset-path", type=Path, help="Local text file, Parquet shard, or Parquet directory"
   )
   source.add_argument("--common-crawl", action="store_true")
   parser.add_argument("--crawl", default=DEFAULT_CRAWL)
@@ -51,6 +51,10 @@ def main():
   parser.add_argument("--checkpoint-every", type=int, default=1000)
   parser.add_argument("--log-every", type=int, help="Steps between loss reports")
   parser.add_argument("--wandb", action="store_true", help="Log training loss to Weights & Biases")
+  parser.add_argument(
+    "--wandb-profile", action="store_true",
+    help="Enable W&B and upload a JAX trace of up to five training steps after step 1",
+  )
   parser.add_argument("--tiny", action="store_true")
   parser.add_argument("--num-devices", type=int, default=1)
   parser.add_argument("--batch-size-per-device", type=int, help="Override the model's B setting")
@@ -79,8 +83,11 @@ def main():
   logger.info("Loading training config and tokenizer from settings in %s", args.config)
   cfg = load_trainconfig(args.config, tiny=args.tiny)
   dataset_path = args.dataset_path or cfg.dataset_path
-  if not args.common_crawl and (not dataset_path or not Path(dataset_path).is_file()):
-    parser.error("provide --common-crawl or an existing dataset file")
+  local_shard_directory = bool(dataset_path) and Path(dataset_path).is_dir()
+  if not args.common_crawl and not local_shard_directory and (
+    not dataset_path or not Path(dataset_path).is_file()
+  ):
+    parser.error("provide --common-crawl or an existing dataset file or Parquet directory")
   cfg = cfg.replace(dataset_path=str(dataset_path))
   if args.steps is not None:
     cfg = cfg.replace(num_train_steps=args.steps)
@@ -88,7 +95,7 @@ def main():
   batch_size_per_device = args.batch_size_per_device or cfg.batch_size
   cfg = cfg.replace(batch_size=batch_size_per_device * args.num_devices)
   latest = args.output.with_suffix(".latest" + args.output.suffix)
-  log_every = args.log_every or (10 if args.common_crawl else 1)
+  log_every = args.log_every or (10 if args.common_crawl or local_shard_directory else 1)
   logger.info("Global batch size %d, sequence length %d, loss interval %d steps",
               cfg.batch_size, cfg.weight_cfg.T, log_every)
 
@@ -105,17 +112,38 @@ def main():
       parser.error("Common Crawl requires a tokenizer, an EOS token, and a matching model V")
 
   tracking = nullcontext()
-  if args.wandb:
+  if args.wandb or args.wandb_profile:
     import wandb
 
     logger.info("Initializing Weights & Biases")
     tracking = wandb.init()
 
-  with tracking as run:
+  with tracking as run, ExitStack() as resources, ExitStack() as trace:
     def log_loss(step, loss):
       run.log({"train_loss": loss}, step=step)
 
     on_log = log_loss if run is not None else None
+    profile_dir = None
+    profiled_steps = 0
+
+    def profile_step(step, state):
+      nonlocal profile_dir, profiled_steps
+      if step == 1:
+        jax.block_until_ready(state)
+        profile_dir = resources.enter_context(TemporaryDirectory(prefix="qwen-jax-profile-"))
+        trace.enter_context(jax.profiler.trace(profile_dir, create_perfetto_trace=True))
+      elif step <= 6:
+        profiled_steps += 1
+        if step == 6:
+          jax.block_until_ready(state)
+          trace.close()
+
+    def on_step(step, state):
+      if args.common_crawl or local_shard_directory:
+        checkpoint_periodically(step, state)
+      if args.wandb_profile:
+        profile_step(step, state)
+
     if args.common_crawl:
       logger.info("Training on Common Crawl %s with a byte budget of %s and step limit %s",
                   args.crawl, f"{args.crawl_bytes:,}", args.steps)
@@ -125,13 +153,24 @@ def main():
           sequence_length=cfg.weight_cfg.T, eos_token_id=eos,
         )
         batches = packed if args.steps is None else islice(packed, args.steps)
+
         state, _ = train_loop(
-          cfg, mesh=mesh, batches=batches, on_step=checkpoint_periodically,
+          cfg, mesh=mesh, batches=batches, on_step=on_step,
           log_every=log_every, on_log=on_log,
         )
     else:
       logger.info("Training on dataset %s", dataset_path)
-      state, _ = train_loop(cfg, mesh=mesh, log_every=log_every, on_log=on_log)
+      state, _ = train_loop(cfg, mesh=mesh, on_step=on_step, log_every=log_every, on_log=on_log)
+    if profile_dir is not None:
+      if profiled_steps < 5:
+        jax.block_until_ready(state)
+        trace.close()
+      if profiled_steps:
+        artifact = wandb.Artifact(f"jax-profile-{run.id}", type="profile")
+        artifact.add_dir(profile_dir)
+        run.log_artifact(artifact)
+      else:
+        logger.warning("JAX profiling requires at least two training steps")
     logger.info("Saving final checkpoint to %s", args.output)
     save_checkpoint(args.output, state)
   logger.info("Training complete")

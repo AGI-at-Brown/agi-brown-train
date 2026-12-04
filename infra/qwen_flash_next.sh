@@ -4,7 +4,7 @@
 #SBATCH --gres=gpu:4
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=16G
-#SBATCH --time=12:00:00
+#SBATCH --time=16:00:00
 #SBATCH --output=slurm-%x-%j.out
 
 set -euo pipefail
@@ -26,7 +26,15 @@ if [[ -f wandb.env ]]; then
   source wandb.env
   set +a
 fi
-if [[ -n ${WANDB_API_KEY:-} ]]; then
+wandb_profile=false
+source_args=(--common-crawl)
+for arg in "$@"; do
+  case "$arg" in
+    --wandb-profile) wandb_profile=true ;;
+    --dataset-path|--dataset-path=*|--common-crawl) source_args=() ;;
+  esac
+done
+if [[ -n ${WANDB_API_KEY:-} || "$wandb_profile" == true ]]; then
   export WANDB_PROJECT="${WANDB_PROJECT:-qwen-flash-next}"
   export WANDB_NAME="${WANDB_NAME:-slurm-${SLURM_JOB_ID}}"
   uv_dependencies+=(--with wandb)
@@ -36,4 +44,4 @@ fi
 printf '[%s] Launching Qwen Flash Next training\n' "$(date -Is)"
 exec uv run "${uv_dependencies[@]}" python -u -m experiments.pretraining.qwen_flash_next \
   --num-devices 4 --output "artifacts/qwen_flash_next/${SLURM_JOB_ID}.msgpack" \
-  "${tracking_args[@]}" "$@" --common-crawl
+  "${tracking_args[@]}" "$@" "${source_args[@]}"
