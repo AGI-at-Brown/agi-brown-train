@@ -22,3 +22,11 @@ To test on ARC AGI 3, add your API key as `ARC_API_KEY` to .env in the root fold
 
 The 130M FineWeb-Edu and vintage (pre-1931) models, and the scripts to sample from and evaluate
 them, are in [experiments/models_130m](experiments/models_130m/README.md).
+
+## Todo
+([pretrain] for qwen-flash-next architecture)
+- [ ] hyper-connections
+- [ ] untie params.embed (easy task)
+- [ ] swiglu for dense transformer (easy task)
+- [ ] profile and try to saturate GPU
+- [ ] multi-token prediction
