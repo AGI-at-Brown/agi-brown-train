@@ -94,6 +94,40 @@ def test_topk_swiglu_matches_dense_reference_and_gradients(num_experts, top_k):
       np.testing.assert_allclose(actual, expected, atol=1e-6, rtol=1e-5)
 
 
+@pytest.mark.parametrize("capacity_factor", [0.5, 1.0])
+def test_topk_capacity_drops_latest_assignments_per_expert(capacity_factor):
+  num_experts, top_k = 4, 2
+  expert_key, token_key = jax.random.split(jax.random.key(3))
+  params = init_topk_moe(expert_key, 3, num_experts, 5, 6)
+  tokens = jax.random.normal(token_key, (2, 5, 3))
+  num_tokens = 10
+  capacity = int(np.ceil(capacity_factor * num_tokens * top_k / num_experts))
+
+  def reference(params, tokens):
+    flat = tokens.reshape(num_tokens, -1)
+    logits = flat @ params.router
+    selected_logits, ids = jax.lax.top_k(logits, top_k)
+    weights = jax.nn.softmax(selected_logits, axis=-1)
+    dense_weights = (jax.nn.one_hot(ids, num_experts) * weights[..., None]).sum(axis=1)
+    selected = jax.nn.one_hot(ids, num_experts).sum(axis=1)
+    # Each expert keeps its first `capacity` tokens in token order.
+    keep = selected * (jnp.cumsum(selected, axis=0) <= capacity)
+    experts = jax.vmap(swiglu_block, in_axes=(0, None))(params.experts, flat[None])[:, 0]
+    routed = jnp.einsum("end,ne->nd", experts, dense_weights * keep)
+    return routed.reshape(tokens.shape) + swiglu_block(params.shared, tokens)
+
+  apply = jax.jit(lambda p, x: topk_moe_block(p, x, top_k, True, capacity_factor=capacity_factor))
+  expected = reference(params, tokens)
+  np.testing.assert_allclose(apply(params, tokens), expected, atol=1e-6)
+  if capacity_factor < 1:
+    lossless = topk_moe_block(params, tokens, top_k, True)
+    assert not np.allclose(lossless, expected, atol=1e-6), "capacity should drop assignments"
+  actual_grad = jax.grad(lambda p: jnp.sum(apply(p, tokens) ** 2))(params)
+  expected_grad = jax.grad(lambda p: jnp.sum(reference(p, tokens) ** 2))(params)
+  for actual, expected in zip(jax.tree.leaves(actual_grad), jax.tree.leaves(expected_grad)):
+    np.testing.assert_allclose(actual, expected, atol=1e-6, rtol=1e-5)
+
+
 def test_bfloat16_router_preserves_small_logit_differences():
   params = init_topk_moe(jax.random.key(0), 2, 2, 3, 3)
   params = jax.tree.map(lambda weight: weight.astype(jnp.bfloat16), params)
@@ -104,4 +138,13 @@ def test_bfloat16_router_preserves_small_logit_differences():
   expert = jax.tree.map(lambda weight: weight[1], params.experts)
   expected = swiglu_block(expert, tokens) + swiglu_block(params.shared, tokens)
   actual = jax.jit(lambda p, x: topk_moe_block(p, x, 1, True))(params, tokens)
-  np.testing.assert_array_equal(actual, expected)
+  # The batched expert matmul may round differently from swiglu_block by about one BF16 step
+  # (2**-8 relative). Picking the wrong expert would move the output far more than that.
+  np.testing.assert_allclose(
+    np.asarray(actual, np.float32), np.asarray(expected, np.float32), rtol=2**-7, atol=2**-7
+  )
+  wrong_expert = jax.tree.map(lambda weight: weight[0], params.experts)
+  wrong = swiglu_block(wrong_expert, tokens) + swiglu_block(params.shared, tokens)
+  assert not np.allclose(
+    np.asarray(actual, np.float32), np.asarray(wrong, np.float32), rtol=2**-7, atol=2**-7
+  )
