@@ -226,8 +226,10 @@ def train_loop(train_cfg, *, mesh=None, batches=None, on_step=None, log_every=1,
   def step(state, batch):
     return train_step(train_cfg, state, batch)
 
+  # Donating the state lets XLA write the updated params and Adam moments into the old buffers
+  # instead of holding two copies.
   if mesh is None:
-    step_fn = jax.jit(step)
+    step_fn = jax.jit(step, donate_argnums=0)
   else:
     train_state = replicate_state(train_state, mesh)
     replicated = NamedSharding(mesh, P())
@@ -236,10 +238,13 @@ def train_loop(train_cfg, *, mesh=None, batches=None, on_step=None, log_every=1,
       step,
       in_shardings=(replicated, batch_sharding),
       out_shardings=(replicated, replicated),
+      donate_argnums=0,
     )
   if batches is None:
     batches = get_dataset(train_cfg)
   metrics = None
+  # Summed on the device, so steps between logs never wait for the GPU to finish.
+  loss_sum, losses_summed = 0.0, 0
   print("Waiting for the first training batch", flush=True)
   for step_number, examples in enumerate(batches, start=1):
     if step_number == 1:
@@ -247,8 +252,11 @@ def train_loop(train_cfg, *, mesh=None, batches=None, on_step=None, log_every=1,
     if mesh is not None:
       examples = shard_batch(examples, mesh)
     train_state, metrics = step_fn(train_state, examples)
+    loss_sum, losses_summed = loss_sum + metrics["train_loss"], losses_summed + 1
     if step_number == 1 or step_number % log_every == 0:
-      loss = float(metrics["train_loss"])
+      # Mean training loss over the steps since the previous log.
+      loss = float(loss_sum) / losses_summed
+      loss_sum, losses_summed = 0.0, 0
       print(f"step {step_number} loss {loss:.6f}", flush=True)
       if on_log is not None:
         on_log(step_number, loss)

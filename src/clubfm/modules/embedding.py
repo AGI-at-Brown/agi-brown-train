@@ -1,12 +1,12 @@
-"""One-hot embedding lookup and tied language-model output projection."""
+"""Embedding lookup and tied language-model output projection."""
 
-import jax
 import jax.numpy as jnp
 
 
 def embed_tokens(embed, tokens):
-  one_hot = jax.nn.one_hot(tokens, embed.shape[0])
-  return jnp.einsum("vd,btv->btd", embed, one_hot)
+  # A gather; its gradient is a scatter-add into the rows that were used. Multiplying by a
+  # one-hot matrix gives the same result but builds a [batch, time, vocab] tensor every step.
+  return jnp.take(embed, tokens, axis=0)
 
 
 def project_logits(embed, x):
