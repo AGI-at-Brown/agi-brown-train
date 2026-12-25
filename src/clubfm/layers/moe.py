@@ -1,5 +1,6 @@
 """Mixture-of-experts feed-forward layers."""
 
+import math
 from dataclasses import dataclass
 
 import jax
@@ -132,11 +133,19 @@ def _blocked_experts(experts, tokens, sorted_ids, counts, block_size):
   return outputs.reshape(-1, width)[slots]
 
 
-def topk_moe_block(params, tokens, top_k, normalize_weights, *, return_aux=False, data_axis=None):
-  """Apply single-device top-k routing to tokens of shape [batch, time, width]."""
+def topk_moe_block(
+  params, tokens, top_k, normalize_weights, *, return_aux=False, capacity_factor=None, data_axis=None
+):
+  """Apply single-device top-k routing to tokens of shape [batch, time, width].
+
+  By default all assignments are kept. With capacity_factor, each expert keeps
+  its earliest assignments up to that multiple of an even split.
+  """
   num_experts = params.router.shape[-1]
   if not 1 <= top_k <= num_experts:
     raise ValueError("top_k must be between 1 and the number of experts")
+  if capacity_factor is not None and capacity_factor <= 0:
+    raise ValueError("capacity_factor must be positive")
 
   flat = tokens.reshape(-1, tokens.shape[-1])
   logits = jnp.matmul(flat, params.router, preferred_element_type=jnp.float32)
@@ -147,22 +156,30 @@ def topk_moe_block(params, tokens, top_k, normalize_weights, *, return_aux=False
   else:
     weights = jnp.take_along_axis(probabilities, expert_ids, axis=-1)
 
-  # Keep each expert's assignments contiguous within this device.
   assignments = expert_ids.reshape(-1)
   order = jnp.argsort(assignments, stable=True)
+  sorted_experts = assignments[order]
   token_index = order // top_k
-  group_sizes = jnp.bincount(assignments, length=num_experts).astype(jnp.int32)
-  sorted_tokens = flat[token_index]
+  group_sizes = jnp.bincount(assignments, length=num_experts)
   experts = params.experts
-  # Avoid the GPU ragged_dot lowering that expands every row across all experts.
-  # For small batches, packing whole blocks would cost more than the expansion.
+  sorted_tokens = flat[token_index]
   block_size = 1024
-  if assignments.size >= block_size and num_experts > 1:
-    outputs = _blocked_experts(experts, sorted_tokens, assignments[order], group_sizes, block_size)
+  if capacity_factor is None and assignments.size >= block_size and num_experts > 1:
+    outputs = _blocked_experts(experts, sorted_tokens, sorted_experts, group_sizes, block_size)
   else:
-    hidden = jax.nn.silu(jax.lax.ragged_dot(sorted_tokens, experts.w1, group_sizes))
-    hidden *= jax.lax.ragged_dot(sorted_tokens, experts.w2, group_sizes)
-    outputs = jax.lax.ragged_dot(hidden, experts.w3, group_sizes)
+    capacity = flat.shape[0]
+    if capacity_factor is not None:
+      even_split = assignments.size / num_experts
+      capacity = min(capacity, max(1, math.ceil(capacity_factor * even_split)))
+    starts = jnp.cumsum(group_sizes) - group_sizes
+    slots = jnp.arange(assignments.size) - starts[sorted_experts]
+    # Slots at or past the capacity are out of bounds: dropped on write, zero on read.
+    dispatched = jnp.zeros((num_experts, capacity, flat.shape[-1]), flat.dtype)
+    dispatched = dispatched.at[sorted_experts, slots].set(sorted_tokens, mode="drop")
+    hidden = jax.nn.silu(dispatched @ experts.w1) * (dispatched @ experts.w2)
+    expert_outputs = hidden @ experts.w3
+    outputs = expert_outputs.at[sorted_experts, slots].get(mode="fill", fill_value=0)
+
   gated = outputs * weights.reshape(-1)[order][:, None]
   routed = jnp.zeros(flat.shape, gated.dtype).at[token_index].add(gated).astype(outputs.dtype)
   output = routed.reshape(tokens.shape) + swiglu_block(params.shared, tokens)
