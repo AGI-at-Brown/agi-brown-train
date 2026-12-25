@@ -1,4 +1,4 @@
-"""Read documents from a local Parquet shard."""
+"""Read documents from local Parquet shards."""
 
 from collections.abc import Iterator
 from pathlib import Path
@@ -7,6 +7,19 @@ from pyarrow.parquet import ParquetFile
 
 
 def read_documents(path: str | Path) -> Iterator[str]:
+  """Yield documents from one shard or a directory in filename order."""
+  path = Path(path)
+  if path.is_dir():
+    shards = sorted(shard for shard in path.glob("*.parquet") if shard.is_file())
+    if not shards:
+      raise ValueError(f"No Parquet shards found in {path}")
+    for shard in shards:
+      yield from _read_shard(shard)
+  else:
+    yield from _read_shard(path)
+
+
+def _read_shard(path: Path) -> Iterator[str]:
   """Yield nonblank documents from the text column in file order."""
   with ParquetFile(path) as shard:
     if shard.schema_arrow.names.count("text") != 1:

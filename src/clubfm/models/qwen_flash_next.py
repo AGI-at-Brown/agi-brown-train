@@ -6,6 +6,7 @@ import jax
 import jax.numpy as jnp
 from flax import struct
 
+from clubfm.layers.distributed_moe import make_local_moe
 from clubfm.layers.gated_delta import GatedDeltaParams, gated_delta_block
 from clubfm.layers.moe import TopKMoEParams, init_topk_moe, topk_moe_block
 from clubfm.layers.sparse_attention import (
@@ -164,7 +165,11 @@ def _init_layer(cfg, key, layer_index):
   return Layer(attn=attn, mlp=mlp)
 
 
-def forward(params, tokens, cfg, *, return_router_aux=False):
+def forward(params, tokens, cfg, *, return_router_aux=False, mesh=None):
+  local_moe = None
+  if cfg.num_experts and mesh is not None and mesh.shape["data"] > 1:
+    local_moe = make_local_moe(mesh, cfg, return_aux=return_router_aux)
+
   x = embed_tokens(params.embed, tokens)
   router_losses = []
 
@@ -187,13 +192,16 @@ def forward(params, tokens, cfg, *, return_router_aux=False):
     # Pre-norm feed-forward. Without it, the SwiGLU output grows with the raw residual scale.
     normalized = rmsnorm(x, 1.0)
     if isinstance(layer.mlp, TopKMoEParams):
-      feed_forward = topk_moe_block(
-        layer.mlp,
-        normalized,
-        cfg.num_experts_per_tok,
-        cfg.norm_topk_prob,
-        return_aux=return_router_aux,
-      )
+      if local_moe is not None:
+        feed_forward = local_moe(layer.mlp, normalized)
+      else:
+        feed_forward = topk_moe_block(
+          layer.mlp,
+          normalized,
+          cfg.num_experts_per_tok,
+          cfg.norm_topk_prob,
+          return_aux=return_router_aux,
+        )
       if return_router_aux:
         feed_forward, router_loss = feed_forward
         router_losses.append(router_loss)

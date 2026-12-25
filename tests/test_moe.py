@@ -148,3 +148,28 @@ def test_bfloat16_router_preserves_small_logit_differences():
   assert not np.allclose(
     np.asarray(actual, np.float32), np.asarray(wrong, np.float32), rtol=2**-7, atol=2**-7
   )
+
+
+
+def test_blocked_experts_keep_overflow_and_empty_groups():
+  from clubfm.layers.moe import _blocked_experts
+
+  experts = init_topk_moe(jax.random.key(11), 3, 4, 5, 3).experts
+  tokens = jax.random.normal(jax.random.key(12), (13, 3))
+  ids = jnp.array([1] * 10 + [3] * 3)
+  counts = jnp.array([0, 10, 0, 3])
+
+  def reference(p, x):
+    return jax.vmap(swiglu_block, in_axes=(0, None))(p, x[None])[ids, 0, jnp.arange(13)]
+
+  def evaluate(apply):
+    def loss(p, x):
+      y = apply(p, x)
+      return jnp.mean(y**2), y
+
+    return jax.jit(jax.value_and_grad(loss, (0, 1), has_aux=True))(experts, tokens)
+
+  expected = evaluate(reference)
+  actual = evaluate(lambda p, x: _blocked_experts(p, x, ids, counts, block_size=4))
+  for a, b in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
+    np.testing.assert_allclose(a, b, atol=1e-5, rtol=1e-5)
