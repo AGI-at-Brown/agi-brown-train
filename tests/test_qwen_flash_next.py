@@ -1,6 +1,8 @@
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
+from jax.sharding import Mesh
 
 from clubfm.layers.gated_delta import GatedDeltaParams, gated_delta_block
 from clubfm.layers.moe import topk_moe_block
@@ -8,7 +10,13 @@ from clubfm.layers.sparse_attention import SparseAttentionParams, sparse_attenti
 from clubfm.models.qwen_flash_next import Config, forward, init_params
 from clubfm.modules.embedding import embed_tokens, project_logits
 from clubfm.modules.normalization import rmsnorm
-from clubfm.training.trainer import TrainConfig, init_train_state, model_apply, train_step
+from clubfm.training.trainer import (
+  TrainConfig,
+  init_train_state,
+  model_apply,
+  train_loop,
+  train_step,
+)
 
 
 def _tiny_config():
@@ -107,3 +115,24 @@ def test_hybrid_qwen_moe_updates_in_jitted_train_step():
     for old, new in zip(jax.tree.leaves(before.mlp), jax.tree.leaves(after.mlp), strict=True):
       assert bool(jnp.all(jnp.isfinite(new)))
       assert not np.array_equal(old, new)
+
+
+def test_distributed_qwen_train_loop_matches_single_device(monkeypatch):
+  if jax.local_device_count() < 2:
+    pytest.skip("Set JAX_NUM_CPU_DEVICES=2 to exercise distributed training")
+  cfg = _tiny_config().replace(L=1, ngram_buckets_per_head=0)
+  train_cfg = TrainConfig(
+    epochs=1, lr=0.001, vocab={}, num_train_steps=1, dataset_path="", batch_size=2, weight_cfg=cfg
+  )
+  ids = np.arange(18, dtype=np.int32).reshape(2, 9) % cfg.V
+  batch = {"observed_ids": ids[:, :-1], "target_ids": ids[:, 1:]}
+  expected = train_loop(train_cfg, batches=[batch])
+
+  def unexpected_global_routing(*args, **kwargs):
+    pytest.fail("Multi-device training bypassed local MoE routing")
+
+  monkeypatch.setattr("clubfm.models.qwen_flash_next.topk_moe_block", unexpected_global_routing)
+  mesh = Mesh(np.array(jax.local_devices()[:2]), ("data",))
+  actual = train_loop(train_cfg, mesh=mesh, batches=[batch])
+  for a, b in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
+    np.testing.assert_allclose(a, b, rtol=1e-4, atol=1e-5)

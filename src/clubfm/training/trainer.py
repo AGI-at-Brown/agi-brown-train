@@ -116,14 +116,16 @@ def model_apply(train_cfg, params, tokens):
   return _model_module(train_cfg.weight_cfg).forward(params, tokens, train_cfg.weight_cfg)
 
 
-def train_step(train_cfg, train_state, batch):
+def train_step(train_cfg, train_state, batch, *, mesh=None):
   cfg = train_cfg.weight_cfg
   use_moe = isinstance(cfg, qwen_flash_next.Config) and cfg.num_experts > 0
 
   def loss_fn(params):
     tokens = batch["observed_ids"]
     if use_moe:
-      logits, router_loss = qwen_flash_next.forward(params, tokens, cfg, return_router_aux=True)
+      logits, router_loss = qwen_flash_next.forward(
+        params, tokens, cfg, return_router_aux=True, mesh=mesh,
+      )
     else:
       logits = model_apply(train_cfg, params, tokens)
       router_loss = jnp.float32(0)
@@ -225,7 +227,7 @@ def train_loop(train_cfg, *, mesh=None, batches=None, on_step=None, log_every=1,
   train_state = init_train_state(train_cfg.weight_cfg)
 
   def step(state, batch):
-    return train_step(train_cfg, state, batch)
+    return train_step(train_cfg, state, batch, mesh=mesh)
 
   if mesh is None:
     step_fn = jax.jit(step)

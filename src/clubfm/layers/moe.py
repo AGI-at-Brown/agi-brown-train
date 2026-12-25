@@ -112,7 +112,27 @@ def init_topk_moe(key, width, num_experts, expert_width, shared_width):
   )
 
 
-def topk_moe_block(params, tokens, top_k, normalize_weights, *, return_aux=False):
+def _blocked_experts(experts, tokens, sorted_ids, counts, block_size):
+  """Pack sorted assignments into fixed-size blocks, each owned by one expert."""
+  n, width = tokens.shape
+  num_experts = counts.size
+  # Rounding each group up wastes at most block_size - 1 rows per expert.
+  num_blocks = (n + num_experts * (block_size - 1)) // block_size
+  blocks = (counts + block_size - 1) // block_size
+  ends = jnp.cumsum(blocks)
+  padding = blocks * block_size - counts
+  slots = jnp.arange(n) + (jnp.cumsum(padding) - padding)[sorted_ids]
+  owners = jnp.searchsorted(ends, jnp.arange(num_blocks), side="right")
+  owners = jnp.minimum(owners, num_experts - 1)  # Unused trailing blocks.
+  packed = jnp.zeros((num_blocks * block_size, width), tokens.dtype)
+  packed = packed.at[slots].set(tokens, indices_are_sorted=True, unique_indices=True)
+  packed = packed.reshape(num_blocks, block_size, width)
+  hidden = jax.nn.silu(packed @ experts.w1[owners]) * (packed @ experts.w2[owners])
+  outputs = hidden @ experts.w3[owners]
+  return outputs.reshape(-1, width)[slots]
+
+
+def topk_moe_block(params, tokens, top_k, normalize_weights, *, return_aux=False, data_axis=None):
   """Apply single-device top-k routing to tokens of shape [batch, time, width]."""
   num_experts = params.router.shape[-1]
   if not 1 <= top_k <= num_experts:
@@ -127,28 +147,33 @@ def topk_moe_block(params, tokens, top_k, normalize_weights, *, return_aux=False
   else:
     weights = jnp.take_along_axis(probabilities, expert_ids, axis=-1)
 
-  # Sort (token, expert) assignments by expert so each expert runs one grouped matmul over
-  # its own tokens. Work scales with top_k, not with the number of experts.
+  # Keep each expert's assignments contiguous within this device.
   assignments = expert_ids.reshape(-1)
   order = jnp.argsort(assignments, stable=True)
   token_index = order // top_k
   group_sizes = jnp.bincount(assignments, length=num_experts).astype(jnp.int32)
   sorted_tokens = flat[token_index]
   experts = params.experts
-  hidden = jax.nn.silu(jax.lax.ragged_dot(sorted_tokens, experts.w1, group_sizes))
-  hidden *= jax.lax.ragged_dot(sorted_tokens, experts.w2, group_sizes)
-  outputs = jax.lax.ragged_dot(hidden, experts.w3, group_sizes)
+  # Avoid the GPU ragged_dot lowering that expands every row across all experts.
+  # For small batches, packing whole blocks would cost more than the expansion.
+  block_size = 1024
+  if assignments.size >= block_size and num_experts > 1:
+    outputs = _blocked_experts(experts, sorted_tokens, assignments[order], group_sizes, block_size)
+  else:
+    hidden = jax.nn.silu(jax.lax.ragged_dot(sorted_tokens, experts.w1, group_sizes))
+    hidden *= jax.lax.ragged_dot(sorted_tokens, experts.w2, group_sizes)
+    outputs = jax.lax.ragged_dot(hidden, experts.w3, group_sizes)
   gated = outputs * weights.reshape(-1)[order][:, None]
   routed = jnp.zeros(flat.shape, gated.dtype).at[token_index].add(gated).astype(outputs.dtype)
   output = routed.reshape(tokens.shape) + swiglu_block(params.shared, tokens)
   if not return_aux:
     return output
 
-  # extra stats return path
-
   # A uniform router has a load-balancing loss of one for any top-k.
-  counts = jnp.bincount(expert_ids.reshape(-1), length=num_experts)
-  fractions = counts / max(expert_ids.size, 1)
+  fractions = group_sizes / max(expert_ids.size, 1)
   mean_probabilities = probabilities.sum(axis=0) / max(flat.shape[0], 1)
+  if data_axis is not None:
+    # Equal-sized shards. Average both statistics before their product.
+    fractions, mean_probabilities = jax.lax.pmean((fractions, mean_probabilities), data_axis)
   aux_loss = num_experts * jnp.sum(fractions * mean_probabilities)
   return output, aux_loss
