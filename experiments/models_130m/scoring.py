@@ -21,10 +21,12 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import numpy as np
-from flax.serialization import from_state_dict, msgpack_restore
 
 from clubfm.models import qwen_flash_next, transformer
+from clubfm.training.checkpoint import load_params
 from clubfm.training.trainer import _model_module
+
+__all__ = ["ARCHITECTURES", "ClubfmScorer", "ModelSpec", "load_model_config", "load_params"]
 
 ARCHITECTURES = {"qwen_flash_next": qwen_flash_next.Config, "transformer": transformer.Config}
 
@@ -71,20 +73,6 @@ def load_model_config(path: str | Path) -> ModelSpec:
   elif vocab is None:
     raise ValueError("Configure [data].tokenizer or provide a [vocab] table")
   return ModelSpec(weight_cfg=weight_cfg, tokenizer=tokenizer, vocab=vocab)
-
-
-def load_params(weight_cfg, weights_path: str | Path):
-  """Load params from an exported weights file or a full training checkpoint, as float32."""
-  state = msgpack_restore(Path(weights_path).read_bytes())
-  if isinstance(state, dict) and "params" in state and "opt" in state:
-    state = state["params"]  # full training-state checkpoint
-  template = jax.eval_shape(lambda: _model_module(weight_cfg).init_params(weight_cfg))
-  params = from_state_dict(template, state)
-  expected = jax.tree.map(lambda leaf: leaf.shape, template)
-  actual = jax.tree.map(lambda leaf: np.shape(leaf), params)
-  if expected != actual:
-    raise ValueError(f"{weights_path} does not match the configured model shapes")
-  return jax.tree.map(lambda leaf: jnp.asarray(leaf, jnp.float32), params)
 
 
 def pack_rows(token_lists: Iterable[Sequence[int]], eos_token_id: int, sequence_length: int):

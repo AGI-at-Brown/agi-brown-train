@@ -18,6 +18,7 @@ from clubfm.data.sources.common_crawl import (
   pack_batches,
   stream_documents,
 )
+from clubfm.training.checkpoint import load_params
 from clubfm.training.trainer import load_trainconfig, train_loop
 
 logger = logging.getLogger(__name__)
@@ -58,6 +59,10 @@ def main():
   parser.add_argument("--tiny", action="store_true")
   parser.add_argument("--num-devices", type=int, default=1)
   parser.add_argument("--batch-size-per-device", type=int, help="Override the model's B setting")
+  parser.add_argument(
+    "--init-weights", type=Path,
+    help="Start from these weights (exported .msgpack or full checkpoint) with a fresh optimizer",
+  )
   args = parser.parse_args()
   if args.steps is not None and args.steps <= 0:
     parser.error("--steps must be positive")
@@ -70,6 +75,8 @@ def main():
     parser.error("--log-every must be positive")
   if args.output.exists():
     parser.error(f"Checkpoint already exists: {args.output}")
+  if args.init_weights is not None and not args.init_weights.is_file():
+    parser.error(f"--init-weights file not found: {args.init_weights}")
 
   logger.info("Discovering JAX devices")
   devices = jax.local_devices()
@@ -94,6 +101,11 @@ def main():
 
   batch_size_per_device = args.batch_size_per_device or cfg.batch_size
   cfg = cfg.replace(batch_size=batch_size_per_device * args.num_devices)
+  init_params = None
+  if args.init_weights is not None:
+    logger.info("Loading initial weights from %s", args.init_weights)
+    init_params = load_params(cfg.weight_cfg, args.init_weights)
+
   latest = args.output.with_suffix(".latest" + args.output.suffix)
   log_every = args.log_every or 50
   logger.info("Global batch size %d, sequence length %d, loss interval %d steps",
@@ -156,11 +168,14 @@ def main():
 
         state, _ = train_loop(
           cfg, mesh=mesh, batches=batches, on_step=on_step,
-          log_every=log_every, on_log=on_log,
+          log_every=log_every, on_log=on_log, init_params=init_params,
         )
     else:
       logger.info("Training on dataset %s", dataset_path)
-      state, _ = train_loop(cfg, mesh=mesh, on_step=on_step, log_every=log_every, on_log=on_log)
+      state, _ = train_loop(
+        cfg, mesh=mesh, on_step=on_step, log_every=log_every, on_log=on_log,
+        init_params=init_params,
+      )
     if profile_dir is not None:
       if profiled_steps < 5:
         jax.block_until_ready(state)

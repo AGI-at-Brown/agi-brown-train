@@ -102,8 +102,10 @@ def _model_module(weight_cfg):
   return transformer
 
 
-def init_train_state(weight_cfg):
-  params = _model_module(weight_cfg).init_params(weight_cfg)
+def init_train_state(weight_cfg, params=None):
+  """Fresh Adam state over `params`, or over a random initialization when params is None."""
+  if params is None:
+    params = _model_module(weight_cfg).init_params(weight_cfg)
   opt = adam_init(params)
   return TrainState(weight_cfg=weight_cfg, params=params, opt=opt)
 
@@ -217,14 +219,17 @@ def get_dataset(train_cfg):
   yield from _sample_batches(train_cfg, tokens)
 
 
-def train_loop(train_cfg, *, mesh=None, batches=None, on_step=None, log_every=1, on_log=None):
+def train_loop(
+  train_cfg, *, mesh=None, batches=None, on_step=None, log_every=1, on_log=None, init_params=None
+):
+  """Train from `init_params` (e.g. from `checkpoint.load_params`) or a random initialization."""
   if train_cfg.num_train_steps <= 0:
     raise ValueError("num_train_steps must be positive")
   if mesh is not None and train_cfg.batch_size % mesh.shape["data"]:
     raise ValueError("Global batch size must be divisible by the data mesh size")
 
   print("Initializing model and optimizer", flush=True)
-  train_state = init_train_state(train_cfg.weight_cfg)
+  train_state = init_train_state(train_cfg.weight_cfg, init_params)
 
   def step(state, batch):
     return train_step(train_cfg, state, batch, mesh=mesh)

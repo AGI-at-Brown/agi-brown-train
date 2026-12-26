@@ -1,0 +1,54 @@
+# ~350M Qwen Flash Next (D=768, 16 layers, every 4th one sparse attention; 16 routed experts,
+# 4 per token, width 384, plus a shared expert of width 768). ~328M parameters in total, ~158M
+# used per token; 38M of each are the tied embedding.
+#
+# The FineWeb-Edu 350M model was trained with this shape: 2,441,406 steps x 4 sequences x 1024
+# tokens (10B tokens of FineWeb-Edu plus Stack code) on one 48 GB GPU, lr 6e-4 with 2000 warmup
+# steps and cosine decay to 10% of the peak. It reached 0.905 bits per byte on FineWeb-Edu
+# validation. It ran on a faster copy of this code (padded MoE, cuDNN attention); the parameters
+# and the model math are the same, so its weights load and run here unchanged.
+#
+# main's trainer uses a constant learning rate, so [training] lists only the keys it accepts.
+
+[architecture]
+name = "qwen_flash_next"
+
+[model]
+B = 2 # per-GPU batch size; B=2 fits a 48 GB GPU in float32, B=4 does not
+L = 16
+D = 768
+F = 3072
+N = 24
+K = 4
+H = 32
+V = 49152
+T = 1024 # training sequence length
+rope_theta = 10000.0
+eos_token_id = 0
+ngram_buckets_per_head = 0
+linear_num_key_heads = 12
+linear_num_value_heads = 24
+linear_key_head_dim = 32
+linear_value_head_dim = 32
+linear_conv_kernel_dim = 4
+gated_delta_chunk_size = 32
+indexer_n_heads = 4
+indexer_head_dim = 32
+indexer_compress_ratio = 4
+indexer_budget = 128
+rotary_dim = 32
+num_experts = 16
+num_experts_per_tok = 4
+moe_intermediate_size = 384
+shared_expert_intermediate_size = 768
+norm_topk_prob = true
+
+[training]
+epochs = 1
+lr = 0.0006 # the pretraining peak; set your own for further training
+router_aux_loss_coef = 0.001
+num_train_steps = 1000
+dataset_path = ""
+
+[data]
+tokenizer = "HuggingFaceTB/cosmo2-tokenizer"
