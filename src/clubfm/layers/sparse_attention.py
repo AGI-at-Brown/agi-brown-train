@@ -53,7 +53,8 @@ def compressed_indexer(
 
 # only for the indexer for sparse attention
 def _select_key_blocks(q, k, query_positions, block_ends, block_budget):
-    head_scores = jnp.einsum("btnh,bkh->btnk", q, k)
+    # fp32 scores: summing the heads in bf16 would change which key blocks are picked.
+    head_scores = jnp.einsum("btnh,bkh->btnk", q, k, preferred_element_type=jnp.float32)
     block_scores = jax.nn.relu(head_scores).sum(axis=2)
 
     complete_blocks = query_positions[:, None] >= block_ends
