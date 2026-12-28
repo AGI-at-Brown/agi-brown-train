@@ -46,6 +46,9 @@ class TrainConfig:
   weight_sharding: P = P(None, None)
   tokenizer: Tokenizer | None = struct.field(pytree_node=False, default=None)
   router_aux_loss_coef: float = 0.001
+  # "bfloat16" runs the forward and backward pass on a bf16 copy of the weights (mixed
+  # precision); the stored weights, gradients and optimizer state stay fp32.
+  compute_dtype: str = struct.field(pytree_node=False, default="float32")
 
   @property
   def vocab_size(self):
@@ -116,11 +119,22 @@ def model_apply(train_cfg, params, tokens):
   return _model_module(train_cfg.weight_cfg).forward(params, tokens, train_cfg.weight_cfg)
 
 
+def cast_floating(params, dtype):
+  """Cast the floating-point leaves of a parameter tree to `dtype`."""
+  return jax.tree.map(
+    lambda w: w.astype(dtype) if jnp.issubdtype(w.dtype, jnp.floating) else w, params
+  )
+
+
 def train_step(train_cfg, train_state, batch, *, mesh=None):
   cfg = train_cfg.weight_cfg
   use_moe = isinstance(cfg, qwen_flash_next.Config) and cfg.num_experts > 0
+  compute_dtype = jnp.dtype(train_cfg.compute_dtype)
 
   def loss_fn(params):
+    if compute_dtype != jnp.float32:
+      # The cast is inside the differentiated function, so gradients come back fp32.
+      params = cast_floating(params, compute_dtype)
     tokens = batch["observed_ids"]
     if use_moe:
       logits, router_loss = qwen_flash_next.forward(

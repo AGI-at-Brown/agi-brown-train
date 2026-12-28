@@ -46,7 +46,9 @@ def moe_block(moe, tokens, cfg):
   count = x.shape[0]
   if count == 0:
     return tokens
-  probabilities = jax.nn.softmax(jnp.einsum("nd,de->ne", x, moe.router), axis=-1)
+  # Router logits in fp32, as in topk_moe_block, so bf16 does not flip close expert choices.
+  logits = jnp.einsum("nd,de->ne", x, moe.router, preferred_element_type=jnp.float32)
+  probabilities = jax.nn.softmax(logits, axis=-1)
   assignments = jnp.argmax(probabilities, axis=-1)
   gates = jnp.take_along_axis(probabilities, assignments[:, None], axis=-1)[:, 0]
 
@@ -84,7 +86,7 @@ def moe_block(moe, tokens, cfg):
   outputs = outputs.swapaxes(0, 1).reshape(devices, capacity, width)
   sorted_outputs = outputs[destinations, slots]
   restored = jnp.zeros_like(sorted_outputs).at[order].set(sorted_outputs)
-  return (restored * gates[:, None]).reshape(tokens.shape)
+  return (restored * gates[:, None]).astype(tokens.dtype).reshape(tokens.shape)
 
 
 @struct.dataclass
